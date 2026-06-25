@@ -1,0 +1,840 @@
+import tkinter as tk
+from tkinter import ttk, messagebox, font
+import random
+import time
+import threading
+
+C = {
+    "bg":           "#0d0d1a",
+    "panel":        "#13132b",
+    "card":         "#1a1a35",
+    "border":       "#2a2a50",
+    "accent":       "#7c3aed",
+    "accent2":      "#06b6d4",
+    "accent3":      "#f59e0b",
+    "wall":         "#0a0a18",
+    "wall_line":    "#1a1a38",
+    "empty":        "#1e1e40",
+    "empty_line":   "#2d2d60",
+    "start":        "#10b981",
+    "end":          "#f59e0b",
+    "exploring":    "#3b82f6",
+    "backtrack":    "#ef4444",
+    "solution":     "#06b6d4",
+    "visited":      "#162040",
+    "text":         "#e2e8f0",
+    "text_dim":     "#64748b",
+    "text_bright":  "#f8fafc",
+    "btn":          "#7c3aed",
+    "btn_hover":    "#6d28d9",
+    "btn2":         "#0e7490",
+    "btn_danger":   "#b91c1c",
+    "btn_success":  "#059669",
+    "step_explore": "#1e3a5f",
+    "step_back":    "#3b1010",
+    "step_found":   "#0f3028",
+}
+
+CELL_MIN = 16
+CELL_MAX = 60
+
+
+# ─────────────────────────────────────────────
+#  BACKTRACKING SOLVER (pure Python, generator)
+# ─────────────────────────────────────────────
+class BacktrackSolver:
+    """
+    Recursive backtracking maze solver that yields each step.
+    Yields dicts:  { type, row, col, path, visited, step_num, message }
+    """
+
+    DIRS = [(-1, 0, "UP ↑"), (1, 0, "DOWN ↓"), (0, -1, "LEFT ←"), (0, 1, "RIGHT →")]
+
+    def __init__(self, grid, start, end):
+        self.grid = grid
+        self.rows = len(grid)
+        self.cols = len(grid[0])
+        self.start = start
+        self.end = end
+
+    def solve(self):
+        visited = set()
+        path = []
+        step = [0]
+
+        def backtrack(r, c):
+            if (r, c) == self.end:
+                step[0] += 1
+                yield {
+                    "type": "found",
+                    "row": r, "col": c,
+                    "path": list(path),
+                    "visited": set(visited),
+                    "step_num": step[0],
+                    "message": f"🎉 GOAL REACHED at ({r},{c})! Path length = {len(path)}",
+                }
+                return True
+
+            for dr, dc, direction in self.DIRS:
+                nr, nc = r + dr, c + dc
+                if (0 <= nr < self.rows and 0 <= nc < self.cols
+                        and self.grid[nr][nc] == 0
+                        and (nr, nc) not in visited):
+
+                    visited.add((nr, nc))
+                    path.append((nr, nc))
+                    step[0] += 1
+                    yield {
+                        "type": "explore",
+                        "row": nr, "col": nc,
+                        "path": list(path),
+                        "visited": set(visited),
+                        "step_num": step[0],
+                        "message": (f"Step {step[0]:>4} │ Exploring ({nr},{nc}) "
+                                    f"via {direction} │ Path depth: {len(path)}"),
+                    }
+
+                    found = False
+                    for event in backtrack(nr, nc):
+                        yield event
+                        if event["type"] == "found":
+                            found = True
+                            break
+                    if found:
+                        return True
+
+                    path.pop()
+                    step[0] += 1
+                    yield {
+                        "type": "backtrack",
+                        "row": nr, "col": nc,
+                        "path": list(path),
+                        "visited": set(visited),
+                        "step_num": step[0],
+                        "message": (f"Step {step[0]:>4} │ ↩ BACKTRACK from ({nr},{nc}) — "
+                                    f"Dead end! Depth: {len(path)}"),
+                    }
+            return False
+
+        sr, sc = self.start
+        visited.add((sr, sc))
+        path.append((sr, sc))
+        yield from backtrack(sr, sc)
+
+
+# ─────────────────────────────────────────────
+#  MAZE GENERATOR
+# ─────────────────────────────────────────────
+def generate_maze(rows, cols):
+    """Generate a random maze using recursive division / DFS carving."""
+    # Start with all walls
+    grid = [[1] * cols for _ in range(rows)]
+
+    def carve(r, c):
+        dirs = [(0, 2), (0, -2), (2, 0), (-2, 0)]
+        random.shuffle(dirs)
+        for dr, dc in dirs:
+            nr, nc = r + dr, c + dc
+            if 0 <= nr < rows and 0 <= nc < cols and grid[nr][nc] == 1:
+                grid[r + dr // 2][c + dc // 2] = 0
+                grid[nr][nc] = 0
+                carve(nr, nc)
+
+    # Ensure odd starting point
+    sr, sc = 1, 1
+    grid[sr][sc] = 0
+    carve(sr, sc)
+
+    # Guarantee borders are walls
+    for r in range(rows):
+        grid[r][0] = grid[r][cols - 1] = 1
+    for c in range(cols):
+        grid[0][c] = grid[rows - 1][c] = 1
+
+    return grid
+
+
+# ─────────────────────────────────────────────
+#  MAIN APPLICATION
+# ─────────────────────────────────────────────
+class MazeSolverApp(tk.Tk):
+
+    def __init__(self):
+        super().__init__()
+        self.title("Maze Solver — Backtracking Visualizer")
+        self.configure(bg=C["bg"])
+        self.resizable(True, True)
+
+        # State
+        self.rows = 15
+        self.cols = 21
+        self.cell_size = 30
+        self.grid = [[0] * self.cols for _ in range(self.rows)]
+        self.start = (1, 1)
+        self.end = (self.rows - 2, self.cols - 2)
+        self.draw_mode = "wall"   # wall | erase | start | end
+        self.solving = False
+        self.paused = False
+        self.speed = 50           # ms delay
+        self.step_events = []
+        self.current_step = 0
+        self.solver_thread = None
+        self.path_found = False
+
+        # Colours for cell states (canvas)
+        self.cell_colors = {}
+
+        self._build_ui()
+        self._apply_fonts()
+        self._new_maze()
+
+    # ─── FONTS ───────────────────────────────
+    def _apply_fonts(self):
+        self.font_title  = font.Font(family="Segoe UI", size=14, weight="bold")
+        self.font_label  = font.Font(family="Segoe UI", size=9)
+        self.font_mono   = font.Font(family="Consolas",  size=9)
+        self.font_step   = font.Font(family="Consolas",  size=8)
+        self.font_badge  = font.Font(family="Segoe UI", size=8, weight="bold")
+
+    # ─── UI LAYOUT ───────────────────────────
+    def _build_ui(self):
+        # ── Top bar ──────────────────────────
+        top = tk.Frame(self, bg=C["panel"], pady=8)
+        top.pack(fill="x", side="top")
+
+        tk.Label(top, text="⬡  MAZE SOLVER",
+                 bg=C["panel"], fg=C["accent2"],
+                 font=("Segoe UI", 16, "bold")).pack(side="left", padx=18)
+
+        tk.Label(top, text="Backtracking Algorithm Visualizer",
+                 bg=C["panel"], fg=C["text_dim"],
+                 font=("Segoe UI", 9)).pack(side="left")
+
+        # Badge
+        badge = tk.Label(top, text=" PYTHON ", bg=C["accent"],
+                         fg="white", font=("Segoe UI", 8, "bold"), padx=6, pady=2)
+        badge.pack(side="right", padx=18)
+
+        tk.Frame(self, bg=C["border"], height=1).pack(fill="x")
+
+        # ── Main content ─────────────────────
+        content = tk.Frame(self, bg=C["bg"])
+        content.pack(fill="both", expand=True, padx=0, pady=0)
+
+        # Left: controls
+        self._build_left_panel(content)
+
+        # Centre: canvas
+        self._build_canvas_area(content)
+
+        # Right: step log
+        self._build_right_panel(content)
+
+        # ── Status bar ───────────────────────
+        self._build_status_bar()
+
+    # ─── LEFT PANEL ──────────────────────────
+    def _build_left_panel(self, parent):
+        left = tk.Frame(parent, bg=C["panel"], width=210)
+        left.pack(side="left", fill="y", padx=(0, 1))
+        left.pack_propagate(False)
+
+        def section(title):
+            f = tk.Frame(left, bg=C["card"], pady=4)
+            f.pack(fill="x", padx=8, pady=(8, 0))
+            tk.Label(f, text=title, bg=C["card"], fg=C["accent2"],
+                     font=("Segoe UI", 8, "bold")).pack(anchor="w", padx=8)
+            tk.Frame(f, bg=C["border"], height=1).pack(fill="x", padx=8, pady=(2, 6))
+            return f
+
+        # ── Maze Size ────────────────────────
+        sf = section("⊞  MAZE DIMENSIONS")
+        row_f = tk.Frame(sf, bg=C["card"])
+        row_f.pack(fill="x", padx=8)
+        tk.Label(row_f, text="Rows:", bg=C["card"], fg=C["text"],
+                 font=("Segoe UI", 9), width=6, anchor="w").pack(side="left")
+        self.rows_var = tk.IntVar(value=self.rows)
+        rows_spin = tk.Spinbox(row_f, from_=5, to=35, textvariable=self.rows_var,
+                               width=5, bg=C["empty"], fg=C["text"],
+                               buttonbackground=C["border"], relief="flat",
+                               font=("Segoe UI", 9))
+        rows_spin.pack(side="left", padx=4)
+
+        col_f = tk.Frame(sf, bg=C["card"])
+        col_f.pack(fill="x", padx=8, pady=(4, 0))
+        tk.Label(col_f, text="Cols:", bg=C["card"], fg=C["text"],
+                 font=("Segoe UI", 9), width=6, anchor="w").pack(side="left")
+        self.cols_var = tk.IntVar(value=self.cols)
+        cols_spin = tk.Spinbox(col_f, from_=5, to=51, textvariable=self.cols_var,
+                               width=5, bg=C["empty"], fg=C["text"],
+                               buttonbackground=C["border"], relief="flat",
+                               font=("Segoe UI", 9))
+        cols_spin.pack(side="left", padx=4)
+
+        self._btn(sf, "⟳  Apply Size", self._apply_size, C["btn2"]).pack(
+            fill="x", padx=8, pady=(8, 4))
+
+        # ── Draw Tools ───────────────────────
+        tf = section("✏  DRAW TOOLS")
+        self.draw_mode_var = tk.StringVar(value="wall")
+        tools = [
+            ("🧱  Draw Wall",    "wall",  C["wall_line"]),
+            ("⬜  Erase Wall",   "erase", C["empty_line"]),
+            ("▶  Set Start",     "start", C["start"]),
+            ("⭐  Set End",       "end",   C["end"]),
+        ]
+        for label, mode, col in tools:
+            rb = tk.Radiobutton(tf, text=label, variable=self.draw_mode_var,
+                                value=mode, bg=C["card"], fg=C["text"],
+                                selectcolor=C["accent"],
+                                activebackground=C["card"],
+                                activeforeground=C["accent2"],
+                                font=("Segoe UI", 9), anchor="w",
+                                relief="flat", indicatoron=0,
+                                pady=4, padx=8,
+                                command=lambda m=mode: setattr(self, "draw_mode", m))
+            rb.pack(fill="x", padx=8, pady=1)
+
+        # ── Maze Generation ──────────────────
+        gf = section("⚡  GENERATION")
+        self._btn(gf, "✨  Random Maze",     self._new_maze,      C["btn"]).pack(
+            fill="x", padx=8, pady=2)
+        self._btn(gf, "⬜  Clear All Walls", self._clear_maze,    C["btn2"]).pack(
+            fill="x", padx=8, pady=2)
+        self._btn(gf, "█   Fill All Walls",  self._fill_walls,    C["btn2"]).pack(
+            fill="x", padx=8, pady=2)
+
+        # ── Speed Control ─────────────────────
+        spf = section("⏱  ANIMATION SPEED")
+        tk.Label(spf, text="Delay (ms):", bg=C["card"], fg=C["text"],
+                 font=("Segoe UI", 9)).pack(anchor="w", padx=8)
+        self.speed_var = tk.IntVar(value=self.speed)
+        speed_scale = tk.Scale(spf, from_=1, to=500,
+                               variable=self.speed_var, orient="horizontal",
+                               bg=C["card"], fg=C["text"], troughcolor=C["border"],
+                               highlightthickness=0, relief="flat",
+                               command=lambda v: setattr(self, "speed", int(v)))
+        speed_scale.pack(fill="x", padx=8)
+        labels_f = tk.Frame(spf, bg=C["card"])
+        labels_f.pack(fill="x", padx=8)
+        tk.Label(labels_f, text="Fast", bg=C["card"], fg=C["text_dim"],
+                 font=("Segoe UI", 7)).pack(side="left")
+        tk.Label(labels_f, text="Slow", bg=C["card"], fg=C["text_dim"],
+                 font=("Segoe UI", 7)).pack(side="right")
+
+        # ── Solver Controls ───────────────────
+        cf = section("▶  SOLVER")
+        self.solve_btn = self._btn(cf, "▶  SOLVE  (Backtrack)",
+                                   self._start_solve, C["btn_success"])
+        self.solve_btn.pack(fill="x", padx=8, pady=2)
+
+        ctrl_row = tk.Frame(cf, bg=C["card"])
+        ctrl_row.pack(fill="x", padx=8, pady=2)
+        self.pause_btn = self._btn(ctrl_row, "⏸ Pause", self._toggle_pause, C["btn"])
+        self.pause_btn.pack(side="left", expand=True, fill="x", padx=(0, 2))
+        self._btn(ctrl_row, "⏹ Reset",  self._reset,        C["btn_danger"]).pack(
+            side="left", expand=True, fill="x")
+
+        # ── Legend ────────────────────────────
+        lf = section("◉  LEGEND")
+        legends = [
+            (C["start"],     "Start Cell"),
+            (C["end"],       "End Cell"),
+            (C["exploring"], "Exploring"),
+            (C["backtrack"], "Backtrack"),
+            (C["solution"],  "Solution Path"),
+            (C["visited"],   "Visited"),
+            (C["wall"],      "Wall"),
+        ]
+        for col, label in legends:
+            row = tk.Frame(lf, bg=C["card"])
+            row.pack(fill="x", padx=8, pady=1)
+            tk.Label(row, bg=col, width=2, relief="flat").pack(side="left")
+            tk.Label(row, text=f"  {label}", bg=C["card"], fg=C["text"],
+                     font=("Segoe UI", 8)).pack(side="left")
+
+    # ─── CANVAS AREA ─────────────────────────
+    def _build_canvas_area(self, parent):
+        mid = tk.Frame(parent, bg=C["bg"])
+        mid.pack(side="left", fill="both", expand=True)
+
+        # Header
+        hdr = tk.Frame(mid, bg=C["panel"], pady=6)
+        hdr.pack(fill="x")
+        self.maze_title = tk.Label(hdr, text=f"Maze  {self.rows}×{self.cols}",
+                                   bg=C["panel"], fg=C["text"],
+                                   font=("Segoe UI", 11, "bold"))
+        self.maze_title.pack(side="left", padx=12)
+        self.stat_label = tk.Label(hdr, text="Click & drag to draw walls",
+                                   bg=C["panel"], fg=C["text_dim"],
+                                   font=("Segoe UI", 9))
+        self.stat_label.pack(side="left", padx=4)
+
+        # Canvas container
+        canvas_frame = tk.Frame(mid, bg=C["bg"])
+        canvas_frame.pack(fill="both", expand=True, padx=8, pady=8)
+
+        self.canvas = tk.Canvas(canvas_frame, bg=C["bg"],
+                                highlightthickness=0, relief="flat")
+        self.canvas.pack(fill="both", expand=True)
+
+        # Mouse events
+        self.canvas.bind("<Button-1>",        self._mouse_down)
+        self.canvas.bind("<B1-Motion>",       self._mouse_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._mouse_up)
+        self._mouse_pressed = False
+
+        self.canvas.bind("<Configure>", self._on_resize)
+
+    # ─── RIGHT PANEL (Step log) ───────────────
+    def _build_right_panel(self, parent):
+        right = tk.Frame(parent, bg=C["panel"], width=310)
+        right.pack(side="right", fill="y", padx=(1, 0))
+        right.pack_propagate(False)
+
+        hdr = tk.Frame(right, bg=C["card"], pady=6)
+        hdr.pack(fill="x")
+        tk.Label(hdr, text="↺  BACKTRACKING LOG",
+                 bg=C["card"], fg=C["accent2"],
+                 font=("Segoe UI", 10, "bold")).pack(side="left", padx=10)
+
+        self.step_counter = tk.Label(hdr, text="Steps: 0",
+                                     bg=C["card"], fg=C["accent3"],
+                                     font=("Segoe UI", 9, "bold"))
+        self.step_counter.pack(side="right", padx=10)
+
+        # Stats row
+        stats_frame = tk.Frame(right, bg=C["panel"], pady=4)
+        stats_frame.pack(fill="x", padx=6)
+        self.stat_explore = self._stat_badge(stats_frame, "Explored",  "0", C["exploring"])
+        self.stat_back    = self._stat_badge(stats_frame, "Backtracks","0", C["backtrack"])
+        self.stat_depth   = self._stat_badge(stats_frame, "Max Depth", "0", C["accent"])
+
+        tk.Frame(right, bg=C["border"], height=1).pack(fill="x")
+
+        # Log text
+        log_frame = tk.Frame(right, bg=C["panel"])
+        log_frame.pack(fill="both", expand=True, padx=6, pady=4)
+
+        self.log_text = tk.Text(log_frame, bg=C["bg"], fg=C["text"],
+                                font=("Consolas", 8), wrap="word",
+                                relief="flat", state="disabled",
+                                insertbackground=C["accent"])
+        scrollbar = tk.Scrollbar(log_frame, command=self.log_text.yview,
+                                 bg=C["border"], troughcolor=C["bg"])
+        self.log_text.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        self.log_text.pack(side="left", fill="both", expand=True)
+
+        # Configure text tags
+        self.log_text.tag_configure("explore",
+                                    background=C["step_explore"],
+                                    foreground=C["exploring"])
+        self.log_text.tag_configure("backtrack",
+                                    background=C["step_back"],
+                                    foreground=C["backtrack"])
+        self.log_text.tag_configure("found",
+                                    background=C["step_found"],
+                                    foreground=C["solution"])
+        self.log_text.tag_configure("header",
+                                    foreground=C["accent2"],
+                                    font=("Consolas", 8, "bold"))
+        self.log_text.tag_configure("none_found",
+                                    foreground=C["backtrack"],
+                                    font=("Consolas", 8, "bold"))
+        self.log_text.tag_configure("dim",
+                                    foreground=C["text_dim"])
+
+        # Clear log btn
+        btn_row = tk.Frame(right, bg=C["panel"])
+        btn_row.pack(fill="x", padx=6, pady=4)
+        self._btn(btn_row, "🗑  Clear Log", self._clear_log, C["btn2"]).pack(
+            side="right", padx=4)
+
+        # Path display
+        path_frame = tk.Frame(right, bg=C["card"])
+        path_frame.pack(fill="x", padx=6, pady=(0, 6))
+        tk.Label(path_frame, text="Solution Path:", bg=C["card"], fg=C["text"],
+                 font=("Segoe UI", 8, "bold")).pack(anchor="w", padx=6, pady=(4, 0))
+        self.path_label = tk.Label(path_frame, text="—",
+                                   bg=C["card"], fg=C["solution"],
+                                   font=("Consolas", 8), wraplength=280, justify="left")
+        self.path_label.pack(anchor="w", padx=6, pady=(0, 4))
+
+    # ─── STATUS BAR ──────────────────────────
+    def _build_status_bar(self):
+        bar = tk.Frame(self, bg=C["panel"], pady=4)
+        bar.pack(fill="x", side="bottom")
+        tk.Frame(self, bg=C["border"], height=1).pack(fill="x", side="bottom")
+        self.status_var = tk.StringVar(value="Ready — Draw your maze and press Solve!")
+        tk.Label(bar, textvariable=self.status_var,
+                 bg=C["panel"], fg=C["text_dim"],
+                 font=("Segoe UI", 8)).pack(side="left", padx=12)
+        tk.Label(bar, text="Backtracking (DFS) | O(V+E) time | O(V) space",
+                 bg=C["panel"], fg=C["text_dim"],
+                 font=("Segoe UI", 8)).pack(side="right", padx=12)
+
+    # ─── HELPERS ─────────────────────────────
+    def _btn(self, parent, text, cmd, color):
+        b = tk.Button(parent, text=text, command=cmd,
+                      bg=color, fg="white",
+                      activebackground=C["btn_hover"],
+                      activeforeground="white",
+                      font=("Segoe UI", 9, "bold"),
+                      relief="flat", bd=0, pady=5, padx=6,
+                      cursor="hand2")
+        return b
+
+    def _stat_badge(self, parent, label, value, color):
+        f = tk.Frame(parent, bg=C["border"], padx=1, pady=1)
+        f.pack(side="left", expand=True, fill="x", padx=2)
+        inner = tk.Frame(f, bg=C["card"])
+        inner.pack(fill="both")
+        val_lbl = tk.Label(inner, text=value, bg=C["card"], fg=color,
+                           font=("Segoe UI", 12, "bold"))
+        val_lbl.pack()
+        tk.Label(inner, text=label, bg=C["card"], fg=C["text_dim"],
+                 font=("Segoe UI", 7)).pack()
+        return val_lbl
+
+    # ─── CANVAS DRAWING ──────────────────────
+    def _on_resize(self, event=None):
+        self._draw_maze()
+
+    def _compute_cell_size(self):
+        w = self.canvas.winfo_width()
+        h = self.canvas.winfo_height()
+        if w < 10 or h < 10:
+            return self.cell_size
+        cs = min(w // self.cols, h // self.rows)
+        return max(CELL_MIN, min(cs, CELL_MAX))
+
+    def _draw_maze(self, highlight_path=None, highlight_bt=None,
+                   highlight_explore=None, visited=None, solution=None):
+        self.canvas.delete("all")
+        cs = self._compute_cell_size()
+        self.cell_size = cs
+        pad_x = (self.canvas.winfo_width()  - cs * self.cols) // 2
+        pad_y = (self.canvas.winfo_height() - cs * self.rows) // 2
+
+        for r in range(self.rows):
+            for c in range(self.cols):
+                x0, y0 = pad_x + c * cs, pad_y + r * cs
+                x1, y1 = x0 + cs, y0 + cs
+                cell = (r, c)
+
+                # Determine fill colour
+                if cell == self.start:
+                    fill = C["start"]
+                elif cell == self.end:
+                    fill = C["end"]
+                elif self.grid[r][c] == 1:
+                    fill = C["wall"]
+                elif solution and cell in solution and cell not in (self.start, self.end):
+                    fill = C["solution"]
+                elif highlight_explore == cell:
+                    fill = C["exploring"]
+                elif highlight_path and cell in highlight_path and cell not in (self.start, self.end):
+                    fill = "#1e3060"
+                elif highlight_bt == cell:
+                    fill = C["backtrack"]
+                elif visited and cell in visited:
+                    fill = C["visited"]
+                else:
+                    fill = C["empty"]
+
+                # Draw cell
+                self.canvas.create_rectangle(x0, y0, x1, y1,
+                                             fill=fill,
+                                             outline=C["bg"],
+                                             width=1)
+
+                # Special markers
+                if cell == self.start:
+                    self.canvas.create_text(
+                        (x0+x1)//2, (y0+y1)//2,
+                        text="S", fill="white",
+                        font=("Segoe UI", max(7, cs//3), "bold"))
+                elif cell == self.end:
+                    self.canvas.create_text(
+                        (x0+x1)//2, (y0+y1)//2,
+                        text="E", fill="white",
+                        font=("Segoe UI", max(7, cs//3), "bold"))
+                elif solution and cell in solution and cell not in (self.start, self.end):
+                    if cs >= 20:
+                        self.canvas.create_text(
+                            (x0+x1)//2, (y0+y1)//2,
+                            text="●", fill=C["bg"],
+                            font=("Segoe UI", max(6, cs//4)))
+
+    def _canvas_to_cell(self, x, y):
+        cs = self.cell_size
+        pad_x = (self.canvas.winfo_width()  - cs * self.cols) // 2
+        pad_y = (self.canvas.winfo_height() - cs * self.rows) // 2
+        c = (x - pad_x) // cs
+        r = (y - pad_y) // cs
+        if 0 <= r < self.rows and 0 <= c < self.cols:
+            return int(r), int(c)
+        return None
+
+    # ─── MOUSE EVENTS ────────────────────────
+    def _mouse_down(self, event):
+        if self.solving:
+            return
+        self._mouse_pressed = True
+        self._apply_draw(event.x, event.y)
+
+    def _mouse_drag(self, event):
+        if self.solving or not self._mouse_pressed:
+            return
+        self._apply_draw(event.x, event.y)
+
+    def _mouse_up(self, event):
+        self._mouse_pressed = False
+
+    def _apply_draw(self, x, y):
+        cell = self._canvas_to_cell(x, y)
+        if cell is None:
+            return
+        r, c = cell
+        mode = self.draw_mode_var.get()
+        if mode == "wall":
+            if cell not in (self.start, self.end):
+                self.grid[r][c] = 1
+        elif mode == "erase":
+            self.grid[r][c] = 0
+        elif mode == "start":
+            if self.grid[r][c] == 0:
+                self.start = cell
+        elif mode == "end":
+            if self.grid[r][c] == 0:
+                self.end = cell
+        self._draw_maze()
+
+    # ─── MAZE GENERATION ─────────────────────
+    def _new_maze(self):
+        self._reset()
+        r = self.rows_var.get() | 1   # ensure odd
+        c = self.cols_var.get() | 1
+        self.rows, self.cols = r, c
+        self.grid = generate_maze(r, c)
+
+        # Set start / end intelligently
+        self.start = (1, 1)
+        self.end   = (r - 2, c - 2)
+        self.grid[self.start[0]][self.start[1]] = 0
+        self.grid[self.end[0]][self.end[1]]     = 0
+
+        self.maze_title.config(text=f"Maze  {self.rows}×{self.cols}")
+        self._draw_maze()
+        self._set_status("Random maze generated — press ▶ SOLVE to begin!")
+
+    def _clear_maze(self):
+        self._reset()
+        self.rows = self.rows_var.get()
+        self.cols = self.cols_var.get()
+        self.grid  = [[0]*self.cols for _ in range(self.rows)]
+        # Add border walls
+        for r in range(self.rows):
+            self.grid[r][0] = self.grid[r][self.cols-1] = 1
+        for c in range(self.cols):
+            self.grid[0][c] = self.grid[self.rows-1][c] = 1
+        self.start = (1, 1)
+        self.end   = (self.rows-2, self.cols-2)
+        self.grid[self.start[0]][self.start[1]] = 0
+        self.grid[self.end[0]][self.end[1]] = 0
+        self.maze_title.config(text=f"Maze  {self.rows}×{self.cols}")
+        self._draw_maze()
+
+    def _fill_walls(self):
+        self._reset()
+        self.grid = [[1]*self.cols for _ in range(self.rows)]
+        self.grid[self.start[0]][self.start[1]] = 0
+        self.grid[self.end[0]][self.end[1]]     = 0
+        self._draw_maze()
+
+    def _apply_size(self):
+        self._new_maze()
+
+    # ─── SOLVING ─────────────────────────────
+    def _start_solve(self):
+        if self.solving:
+            return
+        self.grid[self.start[0]][self.start[1]] = 0
+        self.grid[self.end[0]][self.end[1]]     = 0
+
+        self._reset_stats()
+        self._clear_log()
+        self._log("header",
+                  f"══ Maze Solver Started ══\n"
+                  f"   Grid : {self.rows} × {self.cols}\n"
+                  f"   Start: {self.start}\n"
+                  f"   End  : {self.end}\n"
+                  f"   Algorithm: Recursive Backtracking (DFS)\n"
+                  f"{'─'*36}\n")
+
+        solver = BacktrackSolver(self.grid, self.start, self.end)
+        self.step_events = list(solver.solve())
+        self.current_step = 0
+        self.solving = True
+        self.paused = False
+        self.pause_btn.config(text="⏸ Pause")
+        self.solve_btn.config(state="disabled")
+        self._set_status("Solving…  watching the backtracking algorithm in action!")
+
+        # Count totals for stats
+        self._total_explore  = sum(1 for e in self.step_events if e["type"] == "explore")
+        self._total_backtrack = sum(1 for e in self.step_events if e["type"] == "backtrack")
+        self._max_depth      = max((len(e["path"]) for e in self.step_events), default=0)
+
+        self._animate_step()
+
+    def _animate_step(self):
+        if not self.solving:
+            return
+        if self.paused:
+            self.after(100, self._animate_step)
+            return
+        if self.current_step >= len(self.step_events):
+            self._finish_solve()
+            return
+
+        event = self.step_events[self.current_step]
+        self.current_step += 1
+
+        etype   = event["type"]
+        row, col = event["row"], event["col"]
+        path    = set(event["path"])
+        visited = event["visited"]
+        step_n  = event["step_num"]
+        msg     = event["message"]
+
+        # Find solution only on found
+        solution = None
+        if etype == "found":
+            solution = set(event["path"])
+
+        bt_cell  = (row, col) if etype == "backtrack" else None
+        exp_cell = (row, col) if etype == "explore"   else None
+        sol_path = solution if etype == "found" else None
+
+        self._draw_maze(
+            highlight_path=path,
+            highlight_bt=bt_cell,
+            highlight_explore=exp_cell,
+            visited=visited,
+            solution=sol_path
+        )
+
+        # Update log
+        self._log(etype, msg + "\n")
+
+        # Update stats
+        explore_count  = sum(1 for e in self.step_events[:self.current_step]
+                             if e["type"] == "explore")
+        backtrack_count = sum(1 for e in self.step_events[:self.current_step]
+                              if e["type"] == "backtrack")
+        depth           = len(event["path"])
+
+        self.step_counter.config(text=f"Steps: {step_n}")
+        self.stat_explore.config(text=str(explore_count))
+        self.stat_back.config(text=str(backtrack_count))
+        self.stat_depth.config(text=str(depth))
+
+        if etype == "found":
+            path_str = " → ".join(str(p) for p in event["path"])
+            self.path_label.config(text=path_str)
+            self._draw_maze(solution=set(event["path"]), visited=visited)
+            self._finish_solve(success=True, path=event["path"])
+            return
+
+        self.after(self.speed_var.get(), self._animate_step)
+
+    def _finish_solve(self, success=False, path=None):
+        self.solving = False
+        self.solve_btn.config(state="normal")
+
+        if success:
+            msg = f"✅ Path found! Length = {len(path)} steps"
+            self._log("found",
+                      f"\n{'═'*36}\n"
+                      f"  SOLUTION FOUND!\n"
+                      f"  Path length : {len(path)}\n"
+                      f"  Steps taken : {self.current_step}\n"
+                      f"  Explored    : {self._total_explore}\n"
+                      f"  Backtracks  : {self._total_backtrack}\n"
+                      f"  Max depth   : {self._max_depth}\n"
+                      f"{'═'*36}\n")
+        else:
+            # Check if any "found" event exists
+            if not any(e["type"] == "found" for e in self.step_events):
+                msg = "❌ No path found — maze is unsolvable!"
+                self._log("none_found",
+                          f"\n{'═'*36}\n"
+                          f"  NO SOLUTION EXISTS\n"
+                          f"  The maze is unsolvable.\n"
+                          f"{'═'*36}\n")
+                self.path_label.config(text="No solution found.")
+            else:
+                msg = "✅ Solve complete!"
+
+        self._set_status(msg)
+
+    def _toggle_pause(self):
+        if not self.solving:
+            return
+        self.paused = not self.paused
+        self.pause_btn.config(text="▶ Resume" if self.paused else "⏸ Pause")
+        self._set_status("Paused — press Resume to continue." if self.paused
+                         else "Resumed!")
+
+    def _reset(self):
+        self.solving = False
+        self.paused  = False
+        self.step_events = []
+        self.current_step = 0
+        self.solve_btn.config(state="normal")
+        self.pause_btn.config(text="⏸ Pause")
+        self.path_label.config(text="—")
+        self._reset_stats()
+        self._draw_maze()
+        self._set_status("Reset — draw your maze and press Solve!")
+
+    def _reset_stats(self):
+        self.step_counter.config(text="Steps: 0")
+        self.stat_explore.config(text="0")
+        self.stat_back.config(text="0")
+        self.stat_depth.config(text="0")
+
+    # ─── LOG HELPERS ─────────────────────────
+    def _log(self, tag, text):
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", text, tag)
+        self.log_text.configure(state="disabled")
+        self.log_text.see("end")
+
+    def _clear_log(self):
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", "end")
+        self.log_text.configure(state="disabled")
+
+    def _set_status(self, msg):
+        self.status_var.set(msg)
+        self.stat_label.config(text=msg)
+
+
+# ─────────────────────────────────────────────
+#  ENTRY POINT
+# ─────────────────────────────────────────────
+if __name__ == "__main__":
+    app = MazeSolverApp()
+
+    # Center window on screen
+    app.update_idletasks()
+    W, H = 1300, 750
+    sw = app.winfo_screenwidth()
+    sh = app.winfo_screenheight()
+    app.geometry(f"{W}x{H}+{(sw-W)//2}+{(sh-H)//2}")
+    app.minsize(900, 600)
+
+    app.mainloop()
